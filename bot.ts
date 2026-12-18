@@ -6,6 +6,7 @@ import type { Quest } from './src/quest';
 import { runDuplicates, type DupSummary } from './src/duplicates';
 import { markDone, saveState } from './src/state';
 import { cleanupAllProxies } from './src/urProxy';
+import { discordErrorText } from './src/debug';
 
 const startedAt = Date.now();
 let currentUserId: string | null = null;
@@ -59,7 +60,9 @@ async function executeAll(): Promise<void> {
 					reason: ok ? undefined : unsupported ? UNSUPPORTED[unsupported] : client.questErrors.get(quest.id) ?? 'Квест не завершён — подробности в логе',
 				});
 			} catch (e: any) {
-				results.push({ quest, status: 'failed', durationMs: Date.now() - t0, reason: e?.message ?? String(e) });
+				const reason = discordErrorText(e);
+				console.error(`[Exec] "${(quest as any).config?.messages?.quest_name ?? quest.id}" упал: ${reason}`);
+				results.push({ quest, status: 'failed', durationMs: Date.now() - t0, reason });
 			} finally {
 				running.delete(quest);
 				live.bump();

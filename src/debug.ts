@@ -135,6 +135,15 @@ export function rateLimitHeaders(headers: { get(name: string): string | null } |
 	return parts.length ? `{ ${parts.map(([k, v]) => `${k}: ${v}`).join(', ')} }` : '';
 }
 
+/** Настоящий текст ошибки Discord из объекта, который кидает @discordjs/rest (DiscordAPIError). */
+export function discordErrorText(e: any): string {
+	const raw = e?.rawError;
+	if (raw?.message) return `${raw.message}${raw.code ? ` (code ${raw.code})` : ''}`;
+	if (raw && typeof raw === 'object' && Object.keys(raw).length) return JSON.stringify(raw).slice(0, 300);
+	const status = e?.status ?? e?.statusCode;
+	return `${e?.message ?? String(e)}${status ? ` (HTTP ${status})` : ''}`;
+}
+
 /** Читает тело ответа для лога, не ломая основной поток чтения ResponseLike. */
 export async function peekBody(res: any): Promise<string> {
 	try {
