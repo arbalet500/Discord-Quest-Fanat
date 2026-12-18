@@ -5,6 +5,7 @@ import type { Quest } from './src/quest';
 import { runDuplicates, type DupSummary } from './src/duplicates';
 import { markDone, saveState } from './src/state';
 import { cleanupAllProxies } from './src/urProxy';
+import { fetch } from 'undici';
 
 const startedAt = Date.now();
 let currentUserId: string | null = null;
@@ -59,6 +60,11 @@ function runQuest(quest: Quest) {
 client.once(GatewayDispatchEvents.Ready, async ({ data }) => {
 	currentUserId = data.user.id;
 	console.log(process.env.GITHUB_ACTIONS === 'true' ? 'Logged in!' : `Logged in as @${data.user.username}`);
+	// Справочно для детектора пересечения IP: с какого адреса/страны реально вышел этот запуск.
+	fetch('https://api.bringyour.com/my-ip-info', { signal: AbortSignal.timeout(8_000) })
+		.then((r) => r.json())
+		.then((j: any) => console.log(`[IP] Основной IP запуска: ${j?.info?.ip ?? '?'} (${j?.info?.location?.country_code ?? j?.info?.country ?? '?'})`))
+		.catch(() => console.log('[IP] Не удалось определить основной IP (не критично).'));
 	await live.start();
 
 	try {

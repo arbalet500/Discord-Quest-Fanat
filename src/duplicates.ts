@@ -287,7 +287,9 @@ export async function runDuplicates(
 	const mgr = new UrProxyManager(auth.token);
 	// Отдельный REST-клиент для принятия через прокси: @discordjs/rest стирает свой токен при HTTP 401,
 	// изоляция не даёт такому сбою сломать параллельно выполняющиеся обычные квесты.
-	const dupRest = createDiscordRest(client.token);
+	// Метка 'proxy <страна>' нужна детектору пересечения IP в src/debug.ts.
+	const dupLabel = { value: 'proxy (страна не выбрана)' };
+	const dupRest = createDiscordRest(client.token, () => dupLabel.value);
 	const ctx = { stop: undefined as string | undefined };
 	try {
 		await mgr.cleanupStale();
@@ -314,6 +316,7 @@ export async function runDuplicates(
 			}
 			const [country, { items: group }] = [...groups.entries()].sort((a, b) => b[1].score - a[1].score)[0];
 			group.forEach((it) => it.tried.add(country));
+			dupLabel.value = `proxy ${country}`;
 
 			const enrolledIds = await enrollCountry(client, mgr, dupRest, country, group, summary, ctx, onReady);
 			queue = queue.filter((it) => !enrolledIds.has(it.quest.id));

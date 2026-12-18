@@ -8,16 +8,55 @@ import { AllQuestsResponse } from './interface';
 import { Constants } from './constants';
 import { Utils } from './utils';
 import { sendReport } from './report';
+import { DEBUG, dlog, peekBody, rateLimitHeaders, trackRequestEnd, trackRequestStart } from './debug';
 
-async function makeRequest(
-	url: string,
-	init: RequestInit,
-): Promise<ResponseLike> {
-	// console.log(`Making request to ${url} with method ${init.method}...`);
-	if (init.headers) {
-		init.headers = Utils.makeHeaders(init.headers as any);
+/** Короткий маршрут для логов: без query-строки и ID после них не прячем — это не токен. */
+function routeOf(url: string): string {
+	try {
+		return new URL(url).pathname.replace(/^\/api\/v\d+/, '');
+	} catch {
+		return url;
 	}
-	return DefaultRestOptions.makeRequest(url, init);
+}
+
+/**
+ * Делает HTTP-клиент для @discordjs/rest, который пишет лог каждого запроса.
+ * @param label метка источника запроса для логов и для детектора пересечения IP
+ *   ('main' — основной IP, 'proxy …' — через прокси ur.io, меняется на лету через label()).
+ */
+function makeRequestWithLabel(label: () => string) {
+	return async function makeRequest(
+		url: string,
+		init: RequestInit,
+	): Promise<ResponseLike> {
+		if (init.headers) {
+			init.headers = Utils.makeHeaders(init.headers as any);
+		}
+		const tag = label();
+		const method = (init.method ?? 'GET').toUpperCase();
+		const route = routeOf(url);
+		const t0 = Date.now();
+		const reqId = trackRequestStart(tag, method, route);
+		if (DEBUG) console.log(`[HTTP→] [${tag}] ${method} ${route}`);
+		try {
+			const res = await DefaultRestOptions.makeRequest(url, init);
+			const ms = Date.now() - t0;
+			const rl = rateLimitHeaders(res.headers as any);
+			if (DEBUG || res.status >= 400) {
+				console.log(`[HTTP←] [${tag}] ${method} ${route} → ${res.status} (${ms} ms)${rl ? ' ' + rl : ''}`);
+				if (res.status >= 400) {
+					const body = await peekBody(res);
+					if (body) console.log(`[HTTP body] [${tag}] ${method} ${route} → ${body}`);
+				}
+			}
+			return res;
+		} catch (e: any) {
+			console.log(`[HTTP✗] [${tag}] ${method} ${route} упал за ${Date.now() - t0} ms: ${e?.message ?? e}`);
+			throw e;
+		} finally {
+			trackRequestEnd(reqId);
+		}
+	};
 }
 
 /**
@@ -26,10 +65,10 @@ async function makeRequest(
  * @discordjs/rest сам стирает свой токен при HTTP 401 от Discord (защита от утечки токена) —
  * если это случится на запросе через прокси ur.io, общий клиент сломал бы и обычные квесты.
  */
-export function createDiscordRest(token: string): REST {
+export function createDiscordRest(token: string, label: () => string = () => 'main'): REST {
 	const rest = new REST({
 		version: '10',
-		makeRequest,
+		makeRequest: makeRequestWithLabel(label),
 		rejectOnRateLimit: (info: any) => {
 			if (info?.route?.includes('enroll')) return true;
 			const waitMs = Math.max(info?.retryAfter ?? 0, info?.timeToReset ?? 0);
@@ -38,7 +77,7 @@ export function createDiscordRest(token: string): REST {
 	}).setToken(token);
 	rest.on('rateLimited', (info: any) => {
 		console.warn(
-			`\n[RateLimit]\n` +
+			`\n[RateLimit] [${label()}]\n` +
 				`  -> Route: ${info.method} ${info.route}\n` +
 				`  -> Scope: ${info.scope}${info.global ? ' (Global)' : ''}\n` +
 				`  -> Limit: ${info.limit} requests\n` +
@@ -109,7 +148,13 @@ export class ClientQuest extends Client {
 		super({ rest, gateway });
 		this.token = token;
 		this.websocketManager = gateway;
-		gateway.on('error', () => null);
+		// События шлюза: при DEBUG=1 видно всё; closed/invalidSession/error важны всегда —
+		// именно так Discord сигналит о разрыве/компрометации сессии.
+		(gateway as any).on('error', (err: any) => console.error('[WS error]', err?.message ?? err));
+		(gateway as any).on('closed', (code: any) => console.warn(`[WS closed] shard ${code?.shardId ?? ''} code ${code?.code ?? code}`));
+		(gateway as any).on('invalidSession', () => console.warn('[WS] Discord прислал Invalid Session — сессию признали недействительной.'));
+		(gateway as any).on('resumed', () => dlog('WS resumed'));
+		(gateway as any).on('debug', (msg: any) => dlog('WS', msg));
 	}
 	connect() {
 		return Promise.allSettled([
