@@ -32,6 +32,9 @@ const CFG = {
 	enrollDelayMs: num(process.env.DUP_ENROLL_DELAY_MS, 3000),
 	enrollMaxWaitSec: num(process.env.ENROLL_MAX_WAIT_SEC, 90),
 	proxyRetries: num(process.env.UR_PROXY_RETRIES, 2),
+	// Общий потолок на всю фазу приёма дублей — страховка от зависшего запроса через прокси,
+	// который иначе не даёт стартовать выполнению обычных квестов (фаза 2 ждёт конца этой фазы).
+	phaseTimeoutSec: num(process.env.DUP_PHASE_TIMEOUT_SEC, 240),
 	// прокси, который не ответил на проверку страны, считаем нерабочим и пересоздаём
 	strictCountry: !/^(0|false|no)$/i.test(process.env.UR_STRICT_COUNTRY ?? ''),
 };
@@ -293,7 +296,12 @@ export async function runDuplicates(
 	const ctx = { stop: undefined as string | undefined };
 	try {
 		await mgr.cleanupStale();
+		const deadline = Date.now() + CFG.phaseTimeoutSec * 1000;
 		while (queue.length && !ctx.stop) {
+			if (Date.now() > deadline) {
+				ctx.stop = `Истёк общий лимит времени на приём дублей (${CFG.phaseTimeoutSec} с) — остальные примутся в следующий запуск`;
+				break;
+			}
 			// у кого кончились страны — в пропущенные
 			for (const it of queue) {
 				if (!it.countries.some((c) => !it.tried.has(c))) {

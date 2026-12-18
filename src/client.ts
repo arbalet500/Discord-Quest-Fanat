@@ -11,6 +11,9 @@ import { sendReport } from './report';
 import { DEBUG, acquireIpSlot, dlog, familyOf, peekBody, rateLimitHeaders, trackRequestEnd, trackRequestStart } from './debug';
 
 /** Короткий маршрут для логов: без query-строки и ID после них не прячем — это не токен. */
+/** Сколько ждать ответ от Discord, прежде чем считать запрос зависшим (мс). */
+const HTTP_TIMEOUT_MS = Number(process.env.HTTP_TIMEOUT_MS) || 20_000;
+
 function routeOf(url: string): string {
 	try {
 		return new URL(url).pathname.replace(/^\/api\/v\d+/, '');
@@ -44,8 +47,12 @@ function makeRequestWithLabel(label: () => string) {
 		const t0 = Date.now();
 		const reqId = trackRequestStart(tag, method, route);
 		if (DEBUG) console.log(`[HTTP→] [${tag}] ${method} ${route}`);
+		// Без своего тайм-аута запрос может зависнуть НАВСЕГДА, если прокси (особенно бесплатный ur.io)
+		// примет соединение, но не пришлёт ответ — @discordjs/rest это сам не обрывает.
+		const ownSignal = AbortSignal.timeout(HTTP_TIMEOUT_MS);
+		const signal = init.signal ? AbortSignal.any([init.signal, ownSignal]) : ownSignal;
 		try {
-			const res = await DefaultRestOptions.makeRequest(url, init);
+			const res = await DefaultRestOptions.makeRequest(url, { ...init, signal });
 			const ms = Date.now() - t0;
 			const rl = rateLimitHeaders(res.headers as any);
 			if (DEBUG || res.status >= 400) {
@@ -57,8 +64,11 @@ function makeRequestWithLabel(label: () => string) {
 			}
 			return res;
 		} catch (e: any) {
-			console.log(`[HTTP✗] [${tag}] ${method} ${route} упал за ${Date.now() - t0} ms: ${e?.message ?? e}`);
-			throw e;
+			const timedOut = ownSignal.aborted && !init.signal?.aborted;
+			console.log(
+				`[HTTP✗] [${tag}] ${method} ${route} ${timedOut ? `не ответил за ${HTTP_TIMEOUT_MS} мс (тайм-аут)` : `упал за ${Date.now() - t0} ms: ${e?.message ?? e}`}`,
+			);
+			throw timedOut ? Object.assign(new Error(`Request timed out after ${HTTP_TIMEOUT_MS}ms`), { code: 'UND_ERR_HEADERS_TIMEOUT' }) : e;
 		} finally {
 			trackRequestEnd(reqId);
 			release();
