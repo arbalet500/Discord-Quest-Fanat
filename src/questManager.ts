@@ -1,4 +1,5 @@
 import { APIApplication } from 'discord-api-types/v10';
+import type { REST } from '@discordjs/rest';
 import { solveCaptcha } from './captcha';
 import { ClientQuest } from './client';
 import type {
@@ -173,9 +174,9 @@ export class QuestManager implements Iterable<Quest> {
 	acceptQuest(
 		quest: Quest,
 		isAndroid = false,
-		opts: { dispatcher?: unknown; timezone?: string } = {},
+		opts: { dispatcher?: unknown; timezone?: string; rest?: REST } = {},
 	): Promise<Quest | undefined> {
-		return this.client.rest
+		return (opts.rest ?? this.client.rest)
 			.post(`/quests/${quest.id}/enroll`, {
 				body: {
 					location: isAndroid ? 12 : 11, // QUEST_HOME_MOBILE : QUEST_HOME_DESKTOP | https://docs.discord.food/resources/quests#quest-content-type

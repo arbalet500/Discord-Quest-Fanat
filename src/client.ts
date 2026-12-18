@@ -20,6 +20,34 @@ async function makeRequest(
 	return DefaultRestOptions.makeRequest(url, init);
 }
 
+/**
+ * Отдельный REST-клиент с теми же заголовками/подписью, что и основной.
+ * Используется для запросов, которые не должны делить состояние с основным клиентом:
+ * @discordjs/rest сам стирает свой токен при HTTP 401 от Discord (защита от утечки токена) —
+ * если это случится на запросе через прокси ur.io, общий клиент сломал бы и обычные квесты.
+ */
+export function createDiscordRest(token: string): REST {
+	const rest = new REST({
+		version: '10',
+		makeRequest,
+		rejectOnRateLimit: (info: any) => {
+			if (info?.route?.includes('enroll')) return true;
+			const waitMs = Math.max(info?.retryAfter ?? 0, info?.timeToReset ?? 0);
+			return waitMs > 5_000;
+		},
+	}).setToken(token);
+	rest.on('rateLimited', (info: any) => {
+		console.warn(
+			`\n[RateLimit]\n` +
+				`  -> Route: ${info.method} ${info.route}\n` +
+				`  -> Scope: ${info.scope}${info.global ? ' (Global)' : ''}\n` +
+				`  -> Limit: ${info.limit} requests\n` +
+				`  -> Retry after: ${info.retryAfter}ms (${(info.retryAfter / 1000).toFixed(2)}s)\n`,
+		);
+	});
+	return rest;
+}
+
 const originalSend = WebSocketShard.prototype.send;
 WebSocketShard.prototype.send = async function (payload: GatewaySendPayload) {
 	if (payload.op === GatewayOpcodes.Identify) {
@@ -43,6 +71,8 @@ WebSocketShard.prototype.send = async function (payload: GatewaySendPayload) {
 
 export class ClientQuest extends Client {
 	public questManager: QuestManager | null = null;
+	/** Сырой токен (нужен, чтобы при необходимости поднять независимый REST-клиент, см. createDiscordRest). */
+	public token = '';
 	/** Сырой ответ /quests/@me последнего запроса (нужен для excluded_quests). */
 	public lastQuestsResponse: AllQuestsResponse | null = null;
 	public websocketManager: WebSocketManager;
@@ -55,25 +85,7 @@ export class ClientQuest extends Client {
 		if (!token) {
 			throw new Error('Token is required to initialize the client.');
 		}
-		const rest = new REST({
-			version: '10',
-			makeRequest,
-			rejectOnRateLimit: (info: any) => {
-				// If route is /enroll, never sleep on rate limit — reject immediately so bot skips
-				if (info?.route?.includes('enroll')) return true;
-				const waitMs = Math.max(info?.retryAfter ?? 0, info?.timeToReset ?? 0);
-				return waitMs > 5_000;
-			},
-		}).setToken(token);
-		rest.on('rateLimited', (info: any) => {
-			console.warn(
-				`\n[RateLimit]\n` +
-					`  -> Route: ${info.method} ${info.route}\n` +
-					`  -> Scope: ${info.scope}${info.global ? ' (Global)' : ''}\n` +
-					`  -> Limit: ${info.limit} requests\n` +
-					`  -> Retry after: ${info.retryAfter}ms (${(info.retryAfter / 1000).toFixed(2)}s)\n`,
-			);
-		});
+		const rest = createDiscordRest(token);
 		const gateway = new WebSocketManager({
 			token: token,
 			intents: 0,
@@ -95,6 +107,7 @@ export class ClientQuest extends Client {
 			});
 		};
 		super({ rest, gateway });
+		this.token = token;
 		this.websocketManager = gateway;
 		gateway.on('error', () => null);
 	}
