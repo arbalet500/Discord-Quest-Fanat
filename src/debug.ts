@@ -41,7 +41,15 @@ let activeCount = 0;
 const waiters: Array<{ family: Family; resolve: () => void }> = [];
 
 function wakeNext() {
-	if (activeCount > 0 || !waiters.length) return;
+	if (activeCount > 0) return;
+	if (!waiters.length) {
+		// Никто не ждёт — "семья" ничья, а не чья-то. Без этого currentFamily застревал на
+		// последней использованной семье НАВСЕГДА, и если следующей нужна была другая семья,
+		// а новых запросов в её пользу никто не делал (чтобы своим release() разбудить очередь),
+		// acquireIpSlot зависал бы без единого шанса когда-либо продолжиться.
+		currentFamily = null;
+		return;
+	}
 	const chosen = waiters[0].family;
 	currentFamily = chosen;
 	for (let i = waiters.length - 1; i >= 0; i--) {
@@ -52,6 +60,9 @@ function wakeNext() {
 		}
 	}
 }
+
+/** Сколько максимум ждать своей очереди, прежде чем пройти принудительно (страховка от бага в самом замке). */
+const IP_LOCK_TIMEOUT_MS = Number(process.env.IP_LOCK_TIMEOUT_MS) || 90_000;
 
 /** Дождаться своей очереди и вернуть функцию освобождения слота (вызвать в finally). */
 export function acquireIpSlot(family: Family): Promise<() => void> {
@@ -64,9 +75,23 @@ export function acquireIpSlot(family: Family): Promise<() => void> {
 			currentFamily = family;
 			activeCount++;
 			resolve(release);
-		} else {
-			waiters.push({ family, resolve: () => resolve(release) });
+			return;
 		}
+		const waiter = { family, resolve: () => resolve(release) };
+		waiters.push(waiter);
+		// Аварийный выход: если это когда-нибудь зависнет из-за ещё не найденного бага в замке —
+		// лучше принудительно пройти через лимит времени, чем стоять вечно, как сегодня.
+		setTimeout(() => {
+			const idx = waiters.indexOf(waiter);
+			if (idx === -1) return; // уже получил слот штатно
+			waiters.splice(idx, 1);
+			console.warn(
+				`[IP-lock] Ждал слот "${family}" дольше ${IP_LOCK_TIMEOUT_MS} мс — прохожу принудительно (это баг в замке, сообщи о нём).`,
+			);
+			currentFamily = family;
+			activeCount++;
+			resolve(release);
+		}, IP_LOCK_TIMEOUT_MS).unref?.();
 	});
 }
 
