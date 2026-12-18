@@ -8,7 +8,7 @@ import { AllQuestsResponse } from './interface';
 import { Constants } from './constants';
 import { Utils } from './utils';
 import { sendReport } from './report';
-import { DEBUG, dlog, peekBody, rateLimitHeaders, trackRequestEnd, trackRequestStart } from './debug';
+import { DEBUG, acquireIpSlot, dlog, familyOf, peekBody, rateLimitHeaders, trackRequestEnd, trackRequestStart } from './debug';
 
 /** Короткий маршрут для логов: без query-строки и ID после них не прячем — это не токен. */
 function routeOf(url: string): string {
@@ -35,6 +35,12 @@ function makeRequestWithLabel(label: () => string) {
 		const tag = label();
 		const method = (init.method ?? 'GET').toUpperCase();
 		const route = routeOf(url);
+		const queuedAt = Date.now();
+		// Не даёт этому запросу уйти одновременно с запросом с ДРУГОГО IP (main ↔ proxy) —
+		// см. src/debug.ts: именно такое пересечение Discord может счесть компрометацией сессии.
+		const release = await acquireIpSlot(familyOf(tag));
+		const waitMs = Date.now() - queuedAt;
+		if (waitMs > 50) dlog(`[${tag}] подождал ${waitMs} мс, пока освободится другой IP`);
 		const t0 = Date.now();
 		const reqId = trackRequestStart(tag, method, route);
 		if (DEBUG) console.log(`[HTTP→] [${tag}] ${method} ${route}`);
@@ -55,6 +61,7 @@ function makeRequestWithLabel(label: () => string) {
 			throw e;
 		} finally {
 			trackRequestEnd(reqId);
+			release();
 		}
 	};
 }

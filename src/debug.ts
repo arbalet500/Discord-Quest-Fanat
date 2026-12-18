@@ -24,21 +24,62 @@ const active = new Map<number, ActiveReq>();
 let nextId = 1;
 
 /** "main" (основной IP) vs "proxy" (ur.io) — пересечение ищем только МЕЖДУ этими группами. */
-function familyOf(label: string): 'main' | 'proxy' {
+export function familyOf(label: string): 'main' | 'proxy' {
 	return label.startsWith('proxy') ? 'proxy' : 'main';
+}
+
+type Family = 'main' | 'proxy';
+
+/**
+ * Замок, который не даёт запросам с основного IP и через прокси идти ОДНОВРЕМЕННО —
+ * одна "семья" может работать параллельно сама с собой (несколько видео/heartbeat-циклов —
+ * это нормально), но вторая ждёт, пока первая полностью освободится, и только тогда стартует.
+ * Это убирает саму возможность того пересечения, которое логирует trackRequestStart ниже.
+ */
+let currentFamily: Family | null = null;
+let activeCount = 0;
+const waiters: Array<{ family: Family; resolve: () => void }> = [];
+
+function wakeNext() {
+	if (activeCount > 0 || !waiters.length) return;
+	const chosen = waiters[0].family;
+	currentFamily = chosen;
+	for (let i = waiters.length - 1; i >= 0; i--) {
+		if (waiters[i].family === chosen) {
+			activeCount++;
+			const [w] = waiters.splice(i, 1);
+			w.resolve();
+		}
+	}
+}
+
+/** Дождаться своей очереди и вернуть функцию освобождения слота (вызвать в finally). */
+export function acquireIpSlot(family: Family): Promise<() => void> {
+	return new Promise((resolve) => {
+		const release = () => {
+			activeCount--;
+			wakeNext();
+		};
+		if (currentFamily === null || currentFamily === family) {
+			currentFamily = family;
+			activeCount++;
+			resolve(release);
+		} else {
+			waiters.push({ family, resolve: () => resolve(release) });
+		}
+	});
 }
 
 export function trackRequestStart(label: string, method: string, route: string): number {
 	const id = nextId++;
 	for (const other of active.values()) {
 		if (familyOf(other.label) !== familyOf(label)) {
+			// После acquireIpSlot это больше не должно случаться — если видишь это, замок где-то обойдён.
 			const ago = Date.now() - other.start;
 			console.warn(
-				`\n🚨 [Пересечение IP] Прямо сейчас одновременно идут запросы к Discord с РАЗНЫХ адресов:\n` +
+				`\n🚨 [Пересечение IP] (неожиданно — замок должен был это предотвратить)\n` +
 					`   [${other.label}] ${other.method} ${other.route} — начат ${ago} мс назад, ещё не завершён\n` +
-					`   [${label}] ${method} ${route} — начинается сейчас\n` +
-					`   Один и тот же токен используется одновременно с основного IP и через прокси.\n` +
-					`   Discord может посчитать это компрометацией сессии и разлогинить аккаунт.\n`,
+					`   [${label}] ${method} ${route} — начинается сейчас\n`,
 			);
 		}
 	}

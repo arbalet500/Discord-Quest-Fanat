@@ -1,11 +1,11 @@
 import { GatewayDispatchEvents } from 'discord-api-types/v10';
+import { fetch } from 'undici';
 import { ClientQuest } from './src/client';
 import { LiveReport, type QuestResult } from './src/report';
 import type { Quest } from './src/quest';
 import { runDuplicates, type DupSummary } from './src/duplicates';
 import { markDone, saveState } from './src/state';
 import { cleanupAllProxies } from './src/urProxy';
-import { fetch } from 'undici';
 
 const startedAt = Date.now();
 let currentUserId: string | null = null;
@@ -19,7 +19,8 @@ const UNSUPPORTED: Record<string, string> = {
 // Общее состояние запуска (нужно и живой карточке, и обработчику остановки)
 const results: QuestResult[] = [];
 const running = new Set<Quest>();
-const tasks: Promise<void>[] = [];
+/** Квесты, успешно принятые (обычные + дубли) — ждут фазы выполнения. */
+const toExecute: Quest[] = [];
 let found = 0;
 let fatal: string | undefined;
 let dup: DupSummary | undefined;
@@ -27,18 +28,28 @@ let phase: string | undefined = '🔍 Получаю список квестов
 
 const live = new LiveReport(() => ({ phase, running: [...running], results, found, startedAt }));
 
-/** Запускает выполнение квеста параллельно со всеми остальными. */
-function runQuest(quest: Quest) {
+/** Квест принят — ставим в очередь на выполнение (фаза 1 → фаза 2, см. executeAll). */
+function queueForExecution(quest: Quest) {
 	found++;
-	running.add(quest);
+	toExecute.push(quest);
 	live.bump();
-	tasks.push(
+}
+
+/**
+ * Фаза 2: выполняет ВСЕ принятые квесты параллельно, только с основного IP GitHub Actions.
+ * К этому моменту принятие (и обычных квестов, и дублей через прокси ur.io) уже полностью
+ * завершено, поэтому запросы с основного IP и через прокси никогда не идут одновременно.
+ */
+async function executeAll(): Promise<void> {
+	const tasks = toExecute.map((quest) =>
 		(async () => {
+			running.add(quest);
+			live.bump();
 			const t0 = Date.now();
 			const questTasks = (quest as any).config?.task_config_v2?.tasks ?? {};
 			const unsupported = Object.keys(UNSUPPORTED).find((k) => questTasks[k]);
 			try {
-				await client.questManager!.doingQuest(quest);
+				await client.questManager!.executeQuest(quest);
 				const ok = client.completedQuests.has(quest.id);
 				if (ok && (quest as any).isDuplicate) markDone(quest.id);
 				results.push({
@@ -55,6 +66,7 @@ function runQuest(quest: Quest) {
 			}
 		})(),
 	);
+	await Promise.all(tasks);
 }
 
 client.once(GatewayDispatchEvents.Ready, async ({ data }) => {
@@ -71,13 +83,33 @@ client.once(GatewayDispatchEvents.Ready, async ({ data }) => {
 		await client.fetchQuests(false);
 		const quests = client.questManager!.filterQuestsValidToDo();
 		console.log(`Found ${quests.length} valid quests to do.`);
-		quests.forEach(runQuest);
 
-		// Дубли из других стран: принимаются через ur.io, выполняются сразу после принятия
+		// ФАЗА 1а: принимаем ВСЕ обычные квесты (основной IP). Выполнение ещё не начинаем.
+		phase = `📝 Принимаю обычные квесты (${quests.length})…`;
+		live.bump();
+		await Promise.all(
+			quests.map(async (quest) => {
+				if (await client.questManager!.ensureEnrolled(quest)) {
+					queueForExecution(quest);
+				} else {
+					found++;
+					results.push({
+						quest,
+						status: 'failed',
+						durationMs: 0,
+						reason: client.questErrors.get(quest.id) ?? 'Не удалось записаться',
+					});
+					live.bump();
+				}
+			}),
+		);
+
+		// ФАЗА 1б: принимаем дубли из других стран через прокси ur.io. Основной IP в это время
+		// запросов к Discord не шлёт — обычные квесты уже приняты, а выполнять начнём только после.
 		phase = '🌍 Принимаю дубли из других стран через ur.io…';
 		live.bump();
 		try {
-			dup = await runDuplicates(client, client.lastQuestsResponse!, runQuest);
+			dup = await runDuplicates(client, client.lastQuestsResponse!, queueForExecution);
 		} catch (e: any) {
 			console.error('[Dup] Ошибка:', e?.message ?? e);
 			dup = {
@@ -85,10 +117,12 @@ client.once(GatewayDispatchEvents.Ready, async ({ data }) => {
 				countries: [], proxiesCreated: 0, note: 'Ошибка модуля дублей: ' + (e?.message ?? e),
 			};
 		}
-		phase = dup?.enrolled.length ? `🌍 Принято дублей: ${dup.enrolled.length}` : undefined;
-		live.bump();
 
-		await Promise.all(tasks);
+		// ФАЗА 2: принятие полностью закончено (прокси больше не используется) — выполняем
+		// все принятые квесты параллельно, с основного IP GitHub Actions.
+		phase = `🚀 Выполняю ${toExecute.length} квестов…`;
+		live.bump();
+		await executeAll();
 	} catch (e: any) {
 		fatal = e?.message ?? String(e);
 		console.error('Failed to process quests:', fatal);
